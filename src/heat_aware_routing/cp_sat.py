@@ -10,6 +10,11 @@ import time
 
 from ortools.sat.python import cp_model
 
+if __package__:
+    from .length_budget import fits_budget, floor_scaled_length
+else:
+    from length_budget import fits_budget, floor_scaled_length
+
 
 LENGTH_SCALE = 1_000_000
 OBJECTIVE_SCALE = 1_000_000
@@ -50,6 +55,8 @@ def solve(payload: dict[str, object]) -> dict[str, object]:
     origin = int(payload["origin"])
     target = int(payload["target"])
     minimum_length_m = float(payload["minimum_length_m"])
+    # The lower denominator must stay conservative after summing float lengths.
+    minimum_length_m = math.nextafter(minimum_length_m, 0.0) or minimum_length_m
     maximum_length_m = float(payload["maximum_length_m"])
     tolerance_c = float(payload["tolerance_c"])
     time_limit_s = float(payload["time_limit_s"])
@@ -58,6 +65,11 @@ def solve(payload: dict[str, object]) -> dict[str, object]:
     best_mean_c = current_mean_c
     best_edge_indices = tuple(int(value) for value in payload["initial_edge_indices"])
     node_index = {node: index for index, node in enumerate(nodes)}
+    lengths_by_edge = {int(arc[2]): float(arc[3]) for arc in arcs}
+    if not fits_budget(
+        [lengths_by_edge[index] for index in best_edge_indices], maximum_length_m
+    ):
+        raise ValueError("Initial route exceeds the maximum route length.")
 
     model = cp_model.CpModel()
     selected = [model.NewBoolVar(f"x_{index}") for index in range(len(arcs))]
@@ -80,16 +92,13 @@ def solve(payload: dict[str, object]) -> dict[str, object]:
     )
     model.AddCircuit(circuit)
 
-    integer_lengths = [
-        int(round(float(arc[3]) * LENGTH_SCALE)) for arc in arcs
-    ]
+    # Downward rounding keeps each originally feasible path in the integer model.
+    integer_lengths = [floor_scaled_length(float(arc[3]), LENGTH_SCALE) for arc in arcs]
     route_length = sum(
         integer_lengths[index] * selected[index]
         for index in range(len(arcs))
     )
-    model.Add(
-        route_length <= int(math.floor(maximum_length_m * LENGTH_SCALE + 1e-6))
-    )
+    model.Add(route_length <= floor_scaled_length(maximum_length_m, LENGTH_SCALE))
     started = time.perf_counter()
     steps: list[dict[str, object]] = []
     for iteration in range(1, maximum_iterations + 1):
@@ -130,9 +139,6 @@ def solve(payload: dict[str, object]) -> dict[str, object]:
             model.AddHint(selected[index], int(index in hinted_arcs))
 
         solver = cp_model.CpSolver()
-        solver.parameters.max_time_in_seconds = max(
-            0.001, time_limit_s - (time.perf_counter() - started)
-        )
         solver.parameters.max_memory_in_mb = MAX_MEMORY_MB
         solver.parameters.num_search_workers = 1
         solver.parameters.relative_gap_limit = 0.0
@@ -146,101 +152,77 @@ def solve(payload: dict[str, object]) -> dict[str, object]:
         solver.parameters.absolute_gap_limit = (
             transformed_gap_c_m * OBJECTIVE_SCALE
         )
-        status = solver.Solve(model)
-        steps.append(
-            {
+        while True:
+            remaining = time_limit_s - (time.perf_counter() - started)
+            if remaining <= 0:
+                break
+            solver.parameters.max_time_in_seconds = remaining
+            status = solver.Solve(model)
+            has_solution = status in (cp_model.OPTIMAL, cp_model.FEASIBLE)
+            step = {
                 "iteration": iteration,
                 "status": int(status),
-                "objective": (
-                    float(solver.ObjectiveValue())
-                    if status in (cp_model.OPTIMAL, cp_model.FEASIBLE)
-                    else None
-                ),
+                "objective": float(solver.ObjectiveValue()) if has_solution else None,
                 "bound": float(solver.BestObjectiveBound()),
                 "branches": int(solver.NumBranches()),
             }
-        )
-        if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            steps.append(step)
+            if not has_solution:
+                break
+
+            chosen = [index for index, flag in enumerate(selected) if solver.Value(flag)]
+            lengths = [float(arcs[index][3]) for index in chosen]
+            feasible = fits_budget(lengths, maximum_length_m)
+            step["budget_feasible"] = feasible
+            if feasible:
+                thermal_load = math.fsum(
+                    float(arcs[index][3]) * float(arcs[index][4]) for index in chosen
+                )
+                candidate_mean_c = thermal_load / math.fsum(lengths)
+                if candidate_mean_c < best_mean_c:
+                    best_mean_c = candidate_mean_c
+                    best_edge_indices = order_route(arcs, chosen, origin, target)
+
+            transformed_bound = (
+                float(solver.BestObjectiveBound()) / OBJECTIVE_SCALE - rounding_margin
+            )
+            lower_mean_c, certified_gap_c = certified_ratio_gap(
+                best_mean_c=best_mean_c,
+                current_mean_c=current_mean_c,
+                transformed_bound=transformed_bound,
+                minimum_length_m=minimum_length_m,
+                maximum_length_m=maximum_length_m,
+            )
+            if certified_gap_c <= tolerance_c + 1e-8:
+                return {
+                    "status": "optimal_within_tolerance",
+                    "edge_indices": list(best_edge_indices),
+                    "mean_utci_c": best_mean_c,
+                    "optimality_lower_bound_c": lower_mean_c,
+                    "optimality_gap_c": certified_gap_c,
+                    "iterations": iteration,
+                    "solve_seconds": time.perf_counter() - started,
+                    "subproblem_status": (
+                        "optimal" if status == cp_model.OPTIMAL else "feasible_with_bound"
+                    ),
+                    "steps": steps,
+                }
+            if status != cp_model.OPTIMAL:
+                break
+            if feasible:
+                current_mean_c = best_mean_c
+                break
+
+            # An elementary OD path containing all these arcs is the same path.
+            model.Add(sum(selected[index] for index in chosen) <= len(chosen) - 1)
+
+        if remaining <= 0 or status != cp_model.OPTIMAL:
             return {
                 "status": "optimization_not_proven",
                 "iterations": iteration,
                 "solve_seconds": time.perf_counter() - started,
                 "steps": steps,
             }
-
-        chosen = [
-            index
-            for index, variable in enumerate(selected)
-            if solver.Value(variable)
-        ]
-        next_arc = {int(arcs[index][0]): index for index in chosen}
-        ordered_arc_indices: list[int] = []
-        visited = {origin}
-        current = origin
-        while current != target:
-            arc_index = next_arc.get(current)
-            if arc_index is None:
-                raise RuntimeError("CP-SAT route does not connect origin to target.")
-            next_node = int(arcs[arc_index][1])
-            if next_node in visited:
-                raise RuntimeError("CP-SAT route repeats a node.")
-            ordered_arc_indices.append(arc_index)
-            visited.add(next_node)
-            current = next_node
-        if len(ordered_arc_indices) != len(chosen):
-            raise RuntimeError("CP-SAT selected edges outside the OD route.")
-
-        length_m = sum(float(arcs[index][3]) for index in ordered_arc_indices)
-        thermal_load = sum(
-            float(arcs[index][3]) * float(arcs[index][4])
-            for index in ordered_arc_indices
-        )
-        candidate_mean_c = thermal_load / length_m
-        candidate_edges = tuple(
-            int(arcs[index][2]) for index in ordered_arc_indices
-        )
-        if candidate_mean_c < best_mean_c:
-            best_mean_c = candidate_mean_c
-            best_edge_indices = candidate_edges
-
-        objective_rounding_margin = 0.5 * (len(nodes) - 1) / OBJECTIVE_SCALE
-        transformed_bound = (
-            float(solver.BestObjectiveBound()) / OBJECTIVE_SCALE
-            - objective_rounding_margin
-        )
-        lower_mean_c, certified_gap_c = certified_ratio_gap(
-            best_mean_c=best_mean_c,
-            current_mean_c=current_mean_c,
-            transformed_bound=transformed_bound,
-            minimum_length_m=minimum_length_m,
-            maximum_length_m=maximum_length_m,
-        )
-        if certified_gap_c <= tolerance_c + 1e-8:
-            return {
-                "status": "optimal_within_tolerance",
-                "edge_indices": list(best_edge_indices),
-                "mean_utci_c": best_mean_c,
-                "optimality_lower_bound_c": lower_mean_c,
-                "optimality_gap_c": certified_gap_c,
-                "iterations": iteration,
-                "solve_seconds": time.perf_counter() - started,
-                "subproblem_status": (
-                    "optimal" if status == cp_model.OPTIMAL else "feasible_with_bound"
-                ),
-                "steps": steps,
-            }
-        if status != cp_model.OPTIMAL:
-            return {
-                "status": "optimization_not_proven",
-                "edge_indices": list(best_edge_indices),
-                "mean_utci_c": best_mean_c,
-                "optimality_lower_bound_c": lower_mean_c,
-                "optimality_gap_c": certified_gap_c,
-                "iterations": iteration,
-                "solve_seconds": time.perf_counter() - started,
-                "steps": steps,
-            }
-        current_mean_c = best_mean_c
 
     return {
         "status": "optimization_not_proven",
@@ -248,6 +230,27 @@ def solve(payload: dict[str, object]) -> dict[str, object]:
         "solve_seconds": time.perf_counter() - started,
         "steps": steps,
     }
+
+
+def order_route(
+    arcs: list[tuple], chosen: list[int], origin: int, target: int
+) -> tuple[int, ...]:
+    next_arc = {int(arcs[index][0]): arcs[index] for index in chosen}
+    ordered: list[int] = []
+    visited = {origin}
+    current = origin
+    while current != target:
+        arc = next_arc.get(current)
+        if arc is None:
+            raise RuntimeError("CP-SAT route does not connect origin to target.")
+        current = int(arc[1])
+        if current in visited:
+            raise RuntimeError("CP-SAT route repeats a node.")
+        ordered.append(int(arc[2]))
+        visited.add(current)
+    if len(ordered) != len(chosen):
+        raise RuntimeError("CP-SAT selected edges outside the OD route.")
+    return tuple(ordered)
 
 
 def main() -> None:

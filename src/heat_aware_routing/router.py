@@ -14,6 +14,8 @@ from typing import Iterable
 import networkx as nx
 import pandas as pd
 
+from .length_budget import fits_budget, floor_scaled_length
+
 
 @dataclass(frozen=True)
 class MeanThermalEdge:
@@ -39,6 +41,7 @@ class RoutingContext:
     edges: tuple[MeanThermalEdge, ...]
     length_graph: nx.Graph
     incident_edges: dict[int, tuple[int, ...]]
+    length_scale: int
     walking_speed_m_per_min: float
     maximum_length_m: float
     dinkelbach_tolerance_c: float
@@ -134,23 +137,29 @@ def make_routing_context(
             minimum_coverage=minimum_coverage,
         )
     )
+    # Float denominators are powers of two, so one scale represents every
+    # original edge length exactly for Dijkstra and neighborhood pruning.
+    length_scale = max(
+        (edge.length_m.as_integer_ratio()[1] for edge in thermal_edges), default=1
+    )
     length_graph = nx.Graph()
     incident: dict[int, list[int]] = {}
     for index, edge in enumerate(thermal_edges):
+        weight = floor_scaled_length(edge.length_m, length_scale)
         existing = length_graph.get_edge_data(edge.u, edge.v)
         if existing is None or (
-            edge.length_m,
+            weight,
             edge.utci_c,
             edge.edge_id,
         ) < (
-            float(existing["weight"]),
+            existing["weight"],
             float(existing["utci_c"]),
             int(existing["edge_id"]),
         ):
             length_graph.add_edge(
                 edge.u,
                 edge.v,
-                weight=float(edge.length_m),
+                weight=weight,
                 thermal_index=index,
                 utci_c=float(edge.utci_c),
                 edge_id=int(edge.edge_id),
@@ -160,6 +169,7 @@ def make_routing_context(
     return RoutingContext(
         edges=thermal_edges,
         length_graph=length_graph,
+        length_scale=length_scale,
         incident_edges={
             node: tuple(indices) for node, indices in incident.items()
         },
@@ -182,8 +192,8 @@ def route_from_edge_indices(
     if not selected:
         raise ValueError("A route must contain at least one edge.")
     edges = [context.edges[index] for index in selected]
-    length = float(sum(edge.length_m for edge in edges))
-    thermal_load = float(sum(edge.length_m * edge.utci_c for edge in edges))
+    length = math.fsum(edge.length_m for edge in edges)
+    thermal_load = math.fsum(edge.length_m * edge.utci_c for edge in edges)
     return MeanRoute(
         length_m=length,
         mean_utci_c=thermal_load / length,
@@ -273,17 +283,17 @@ def local_route_neighborhood(
     target: int,
 ) -> Neighborhood:
     """Prune arcs that cannot lie on a feasible simple origin–destination path."""
-    maximum = context.maximum_length_m
+    cutoff = floor_scaled_length(context.maximum_length_m, context.length_scale)
     from_origin = nx.single_source_dijkstra_path_length(
         context.length_graph,
         origin,
-        cutoff=maximum,
+        cutoff=cutoff,
         weight="weight",
     )
     to_target = nx.single_source_dijkstra_path_length(
         context.length_graph,
         target,
-        cutoff=maximum,
+        cutoff=cutoff,
         weight="weight",
     )
     candidate_indices = {
@@ -295,6 +305,7 @@ def local_route_neighborhood(
 
     for index in candidate_indices:
         edge = context.edges[index]
+        weight = floor_scaled_length(edge.length_m, context.length_scale)
         for first, second in ((edge.u, edge.v), (edge.v, edge.u)):
             if first == second or first == target or second == origin:
                 continue
@@ -302,10 +313,7 @@ def local_route_neighborhood(
             second_distance = to_target.get(second)
             if first_distance is None or second_distance is None:
                 continue
-            if (
-                float(first_distance) + edge.length_m + float(second_distance)
-                > maximum + 1e-6
-            ):
+            if first_distance + weight + second_distance > cutoff:
                 continue
             arcs.append(
                 DirectedArc(
@@ -388,8 +396,11 @@ def heuristic_initial_route(
             solve_seconds=0.0,
         )
         if (
-            candidate.length_m <= context.maximum_length_m + 1e-6
-            and candidate.mean_utci_c < best.mean_utci_c - 1e-10
+            candidate.mean_utci_c < best.mean_utci_c - 1e-10
+            and fits_budget(
+                [context.edges[index].length_m for index in candidate.edge_indices],
+                context.maximum_length_m,
+            )
         ):
             best = candidate
     return best
@@ -465,7 +476,10 @@ def solve_minimum_mean_utci(
         iterations=int(result["iterations"]),
         solve_seconds=time.perf_counter() - started,
     )
-    if selected.length_m > maximum_length_m + 1e-3:
+    if not fits_budget(
+        [context.edges[index].length_m for index in selected.edge_indices],
+        maximum_length_m,
+    ):
         raise RuntimeError("CP-SAT route exceeded the maximum route length.")
     if selected.length_m + 1e-3 < minimum_length_m:
         raise RuntimeError("CP-SAT route was shorter than the baseline route.")
@@ -564,7 +578,10 @@ def solve_route(
     shortest = shortest_route(context, origin, destination)
     if shortest is None:
         raise ValueError("No route connects the origin and destination on the valid thermal network.")
-    if shortest.length_m > context.maximum_length_m + 1e-6:
+    if not fits_budget(
+        [context.edges[index].length_m for index in shortest.edge_indices],
+        context.maximum_length_m,
+    ):
         required = shortest.length_m / context.walking_speed_m_per_min
         raise ValueError(f"The shortest route requires {required:.2f} minutes, exceeding the budget.")
 
