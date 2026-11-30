@@ -1,4 +1,4 @@
-# Heat-aware walking routes
+# A routing algorithm to reduce pedestrian heat exposure through detours
 
 This Python package compares the shortest walking route with the route of lowest length-weighted Universal Thermal Climate Index (UTCI) within a total walking-time budget. The route solver uses Dinkelbach iteration and OR-Tools CP-SAT on the set of street edges reachable within the budget. Each returned route has no repeated nodes.
 
